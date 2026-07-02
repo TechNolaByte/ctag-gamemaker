@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+scripts/_atk_*
+_atk_*
