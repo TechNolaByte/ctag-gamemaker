@@ -69,11 +69,19 @@ def tokenize(src, templates=False):
         if c in " \t\r\f\v":
             i += 1
             continue
-        # line comment
+        # line comment -- `///` doc comments are preserved as ('doc', text, line);
+        # plain `//` and `////`+ banner rules are dropped.
         if c == "/" and i + 1 < n and src[i + 1] == "/":
-            i += 2
-            while i < n and src[i] != "\n":
-                i += 1
+            doc = (i + 2 < n and src[i + 2] == "/"
+                   and not (i + 3 < n and src[i + 3] == "/")
+                   and _at_line_start(src, i))   # trailing `///` on code is NOT doc
+            j = i + (3 if doc else 2)
+            ds = j
+            while j < n and src[j] != "\n":
+                j += 1
+            if doc:
+                toks.append(("doc", src[ds:j].strip(), line))
+            i = j
             continue
         # block comment
         if c == "/" and i + 1 < n and src[i + 1] == "*":
@@ -100,9 +108,12 @@ def tokenize(src, templates=False):
                             continue
                         break
                     j += 1
-                body = src[start:j].strip().rstrip("\\").strip()
+                body = re.sub(r"\\[ \t]*\r?\n[ \t]*", " ",
+                              src[start:j]).strip().rstrip("\\").strip()
                 if directive == "macro":
                     toks.append(("macro", body, line))
+                elif directive == "define":       # old-style / extension function
+                    toks.append(("define", body, line))
                 line += src[start:j].count("\n")
                 i = j
                 continue
@@ -269,6 +280,30 @@ def _decl_keyword(toks, name_idx):
     return None
 
 
+def _parse_jsdoc(block):
+    """Parse a contiguous `///` comment block (reading order) into
+    (description, [param_names]). Bare lines and @description/@desc become the
+    description; @param/@arg/@argument contribute parameter names."""
+    desc, params = [], []
+    for ln in block:
+        s = ln.strip()
+        if not s:
+            continue
+        m = re.match(r"@(\w+)\s*(.*)", s)
+        if not m:
+            desc.append(s)
+            continue
+        tag, rest = m.group(1).lower(), m.group(2).strip()
+        if tag in ("description", "desc"):
+            if rest:
+                desc.append(rest)
+        elif tag in ("param", "arg", "argument"):
+            pm = re.match(r"(?:\{[^}]*\}\s*)?\[?([\w.]+)", rest)
+            if pm:
+                params.append(pm.group(1))
+    return " ".join(desc).strip(), params
+
+
 def scan(toks):
     """Emit symbol dicts {name, line, kind, owner}.
 
@@ -280,6 +315,7 @@ def scan(toks):
     syms = []
     body_open = {}        # brace token-index -> owner name (or None) for a function body
     seen_globals = set()
+    docs = {t[2]: t[1] for t in toks if t[0] == "doc"}   # source line -> /// text
 
     # ---- Pass A: recognise declarations; register each function body's '{' ----
     i = 0
@@ -287,9 +323,20 @@ def scan(toks):
         kind, val, line = toks[i]
 
         if kind == "macro":
-            m = re.match(r"(?:[A-Za-z_]\w*\s*:\s*)?([A-Za-z_]\w*)", val)
-            if m and m.group(1):
-                syms.append({"name": m.group(1), "line": line, "kind": "macro",
+            m = re.match(r"(?:([A-Za-z_]\w*)\s*:\s*)?([A-Za-z_]\w*)", val)
+            if m and m.group(2):
+                sym = {"name": m.group(2), "line": line, "kind": "macro",
+                       "owner": None, "decl_i": i}
+                if m.group(1):
+                    sym["config"] = m.group(1)   # #macro Config:NAME -> keep config
+                syms.append(sym)
+            i += 1
+            continue
+
+        if kind == "define":               # #define NAME  (extension function)
+            m = re.match(r"([A-Za-z_]\w*)", val)
+            if m:
+                syms.append({"name": m.group(1), "line": line, "kind": "function",
                              "owner": None, "decl_i": i})
             i += 1
             continue
@@ -349,22 +396,31 @@ def scan(toks):
                          "owner": None, "decl_i": i})
             j = i + 2
             if j < n and _is_op(toks[j], "{"):
-                depth, expect = 0, True
+                depth, expect, cur, valtoks, seen_eq = 0, True, None, [], False
                 while j < n:
-                    if _is_op(toks[j], "{"):
+                    tk, tv, tl = toks[j]
+                    if tk == "op" and tv == "{":
                         depth += 1
-                    elif _is_op(toks[j], "}"):
+                    elif tk == "op" and tv == "}":
                         depth -= 1
                         if depth == 0:
                             break
-                    elif depth == 1 and _is_op(toks[j], ","):
-                        expect = True
-                    elif depth == 1 and expect and _is_id(toks[j]):
-                        syms.append({"name": toks[j][1], "line": toks[j][2],
-                                     "kind": "enum_member", "owner": ename,
-                                     "decl_i": j})
+                    elif depth == 1 and tk == "op" and tv == ",":
+                        if cur is not None and valtoks:
+                            cur["value"] = " ".join(valtoks)
+                        cur, valtoks, seen_eq, expect = None, [], False, True
+                    elif depth == 1 and tk == "op" and tv == "=" and cur and not seen_eq:
+                        seen_eq = True
+                    elif depth == 1 and seen_eq and tk != "doc":
+                        valtoks.append(tv if tv else '""')
+                    elif depth == 1 and expect and tk == "id":
+                        cur = {"name": tv, "line": tl, "kind": "enum_member",
+                               "owner": ename, "decl_i": j}
+                        syms.append(cur)
                         expect = False
                     j += 1
+                if cur is not None and valtoks:
+                    cur["value"] = " ".join(valtoks)
             i += 1
             continue
 
@@ -417,6 +473,23 @@ def scan(toks):
             depth -= 1
             while stack and stack[-1][1] >= depth:
                 stack.pop()
+
+    # ---- attach JSDoc: a contiguous /// block immediately above a declaration ----
+    if docs:
+        for s in syms:
+            if s["kind"] not in ("function", "constructor", "method", "static_method"):
+                continue
+            block, k = [], s["line"] - 1
+            while k in docs:
+                block.append(docs[k])
+                k -= 1
+            if block:
+                block.reverse()
+                d, params = _parse_jsdoc(block)
+                if d:
+                    s["doc"] = d
+                if params:
+                    s["params"] = params
 
     for s in syms:
         s.pop("decl_i", None)
@@ -544,6 +617,62 @@ def _rel(root, path):
     return os.path.relpath(path, root).replace("\\", "/")
 
 
+def instance_fields(text, dialect, owner):
+    """Top-level `name = <expr>` assignments in an object's Create event -> the
+    object's instance variables (kind 'field'). Excludes locals (var/static, in
+    any declarator form), dotted / global assignments, method bindings
+    (`= function`), and duplicates. First assignment of each name only."""
+    toks = tokenize(text, dialect == "2026")
+    n = len(toks)
+
+    # pass 1: every name declared local by var/static (any declarator form),
+    # so a later plain `name = ...` to that local is not mistaken for a field.
+    locals_ = set()
+    i = 0
+    while i < n:
+        if toks[i][0] == "id" and toks[i][1] in ("var", "static"):
+            j = i + 1
+            while j < n and toks[j][0] == "id":
+                locals_.add(toks[j][1])
+                j += 1
+                d = 0
+                while j < n:                    # skip this declarator's value
+                    tk, tv = toks[j][0], toks[j][1]
+                    if tk == "op" and tv in "([{":
+                        d += 1
+                    elif tk == "op" and tv in ")]}":
+                        d -= 1
+                    elif d == 0 and tk == "op" and tv in ",;":
+                        break
+                    j += 1
+                if j < n and toks[j][1] == ",":
+                    j += 1
+                    continue                    # next declarator in the list
+                break
+        i += 1
+
+    # pass 2: top-level `name = <expr>` assignments -> instance fields
+    out, seen, depth = [], set(), 0
+    for i in range(n):
+        k, v, ln = toks[i]
+        if k == "op" and v == "{":
+            depth += 1
+        elif k == "op" and v == "}":
+            depth -= 1
+        elif depth == 0 and k == "id" and i + 1 < n and _is_op(toks[i + 1], "="):
+            prev = toks[i - 1] if i > 0 else None
+            nxt2 = toks[i + 2] if i + 2 < n else None
+            if prev and _is_op(prev, "."):
+                continue                        # a.b = ...
+            if nxt2 and _is_id(nxt2, "function"):
+                continue                        # method binding, handled by scan()
+            if v in locals_ or v in seen:
+                continue
+            seen.add(v)
+            out.append({"name": v, "line": ln, "kind": "field", "owner": owner})
+    return out
+
+
 def load_index(root):
     p = Path(root) / INDEX_FILE
     if p.exists():
@@ -559,7 +688,11 @@ def save_index(root, index):
 
 def index_file(root, path, dialect):
     text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
-    return {"hash": _sha(path), "symbols": get_parser(dialect)(text)}
+    syms = get_parser(dialect)(text)
+    m = re.match(r"objects/([^/]+)/Create_0\.gml$", _rel(root, path))
+    if m:                                       # object Create event -> instance vars
+        syms = syms + instance_fields(text, dialect, m.group(1))
+    return {"hash": _sha(path), "symbols": syms}
 
 
 def rebuild(root, dialect):
@@ -606,7 +739,7 @@ def update(root, files, dialect):
 
 _TAG_KIND = {
     "function": "f", "constructor": "C", "method": "m", "static_method": "m",
-    "macro": "d", "enum": "g", "enum_member": "e", "global": "v",
+    "macro": "d", "enum": "g", "enum_member": "e", "global": "v", "field": "i",
 }
 
 
@@ -614,9 +747,15 @@ def emit_tags(root, index):
     lines = []
     for rel, rec in index["files"].items():
         for s in rec["symbols"]:
-            owner = ("\towner:" + s["owner"]) if s.get("owner") else ""
+            ext = ""
+            if s.get("owner"):
+                ext += "\towner:" + s["owner"]
+            if s.get("config"):
+                ext += "\tconfig:" + s["config"]
+            if s.get("doc"):
+                ext += "\tdoc:" + " ".join(s["doc"].split())[:120]
             lines.append("%s\t%s\t%d;\"\t%s%s" % (
-                s["name"], rel, s["line"], _TAG_KIND.get(s["kind"], "x"), owner))
+                s["name"], rel, s["line"], _TAG_KIND.get(s["kind"], "x"), ext))
     lines.sort()
     header = [
         "!_TAG_FILE_FORMAT\t2\t/extended/",
@@ -645,16 +784,24 @@ def emit_project_index(root, index, dialect):
 
     funcs_by_file = {}
     all_macros, all_enums, all_globals = [], [], []
+    enum_members = {}
+    n_fields = n_docs = 0
     for rel, rec in index["files"].items():
         for s in rec["symbols"]:
             if s["kind"] in ("function", "constructor"):
                 funcs_by_file.setdefault(rel, []).append(s)
+                if s.get("doc"):
+                    n_docs += 1
             elif s["kind"] == "macro":
                 all_macros.append((s["name"], rel, s["line"]))
             elif s["kind"] == "enum":
                 all_enums.append((s["name"], rel, s["line"]))
+            elif s["kind"] == "enum_member":
+                enum_members.setdefault(s["owner"], []).append(s)
             elif s["kind"] == "global":
                 all_globals.append((s["name"], rel, s["line"]))
+            elif s["kind"] == "field":
+                n_fields += 1
 
     out = []
     w = out.append
@@ -662,9 +809,10 @@ def emit_project_index(root, index, dialect):
     w("# Project index — %s\n" % proj_name)
     w("> Auto-generated by `.claude-index/gml_index.py` (GML dialect **%s**). "
       "Do not edit by hand; the pre-commit hook regenerates it.\n" % dialect)
-    w("**Totals:** %d GML files · %d symbols · %d macros · %d enums · %d globals\n"
+    w("**Totals:** %d GML files · %d symbols · %d macros · %d enums · %d globals "
+      "· %d fields · %d documented\n"
       % (len(index["files"]), total_syms, len(all_macros), len(all_enums),
-         len(all_globals)))
+         len(all_globals), n_fields, n_docs))
 
     if resmap:
         w("## Objects (%d)\n" % len(resmap["objects"]))
@@ -692,7 +840,12 @@ def emit_project_index(root, index, dialect):
     if all_enums:
         w("## Enums (%d)\n" % len(all_enums))
         for name, rel, line in sorted(all_enums):
-            w("- `%s` — %s:%d" % (name, rel, line))
+            parts = []
+            for m in sorted(enum_members.get(name, []), key=lambda x: x["line"]):
+                parts.append("%s=%s" % (m["name"], m["value"]) if m.get("value")
+                             else m["name"])
+            body = (" — " + ", ".join(parts)) if parts else ""
+            w("- `%s` (%s:%d)%s" % (name, rel, line, body))
         w("")
     if all_macros:
         w("## Macros (%d)\n" % len(all_macros))

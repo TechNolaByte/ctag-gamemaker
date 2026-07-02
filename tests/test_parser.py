@@ -26,6 +26,8 @@ EXPECTED = {
     ("handler", "method", "make_thing"),
     ("on_click", "method", None),
     ("session", "global", None),
+    ("documented_fn", "function", None),
+    ("legacy_script", "function", None),
 }
 FORBIDDEN_NAMES = {
     "ignored_a", "ignored_b", "IgnoredEnum", "IGNORED_MACRO", "not_real",

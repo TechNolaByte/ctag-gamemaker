@@ -1,70 +1,42 @@
-# Parser notes — scope, correctness, and improvement backlog
+# Parser notes — scope, correctness, coverage
 
 ## Audit method
-`scripts/analyze.py` runs the parser over an entire project and checks, per file,
-that the number of `function <id>`, `#macro`, and `enum <id>` tokens the **lexer**
-sees equals the number of matching symbols the **scanner** emits (any mismatch is
-a real lexer/scanner divergence), then tallies how often constructs the indexer
-approximates or ignores actually occur. Run it against your own project with:
-
-```
-python scripts/analyze.py --root <project>
-```
+`scripts/analyze.py` runs the parser over a whole project and checks, per file,
+that lexer token counts (`function`/`#define`, `#macro`, `enum`) equal the
+extracted symbol counts (any mismatch is a lexer/scanner divergence), then
+tallies coverage. Run it on your own project: `python scripts/analyze.py --root <p>`.
 
 ## Correctness
-Validated against a large real-world GameMaker **2022 LTS** project
-(~2,800 `.gml` files, ~6,600 symbols):
+Validated on a large real GameMaker **2022 LTS** project (~2,800 `.gml`, ~7k
+symbols): **0** invariant mismatches, **0** crashes. Hardened over **two
+adversarial verification rounds** (features + edge cases); `tests/` locks the 17
+prior bug-fixes plus 17 feature/edge cases.
 
-- **0** named-function / macro / enum invariant mismatches.
-- **0** crashes.
-- The 17 adversarial edge cases in `tests/test_bugs.py` all pass.
+## What is captured
+- Named **functions**, **constructors** (+parent), **methods**, **static methods**
+  (with `owner:`), and top-level bindings.
+- **`#define`** old-style / extension functions.
+- **JSDoc**: a contiguous, line-leading `///` block immediately above a declaration
+  → `doc` (from `@description`/`@desc` and bare lines) and `params` (`@param`/`@arg`,
+  stripping `{type}`/`[]`). A trailing `///` on a code line is not a doc; a code or
+  blank line between the block and the declaration breaks association.
+- **Enums** and **enum member values** (`A = 1 << 3` → value `"1 << 3"`).
+- **`#macro`**, including **config-scoped** (`#macro Release:NAME` → name `NAME`,
+  `config` = `Release`), so build-config variants no longer collide.
+- **globals** (`globalvar`, first `global.x =`).
+- **Create-event instance fields**: top-level `x = …` in `objects/<o>/Create_0.gml`
+  → `field` owned by the object, excluding `var`/`static` locals (across comma
+  lists and prior declarations), dotted/`global.` assignments, method bindings,
+  and duplicates.
 
-On real code the lexer and scanner never disagree — the items below are about
-**coverage** (indexing more), not correctness.
+## `tags` format
+`name <TAB> file <TAB> line;" <TAB> kind` + optional `owner:` / `config:` / `doc:`
+extension fields. Kinds: `f` function · `C` constructor · `m` method/static ·
+`d` macro · `g` enum · `e` enum member · `v` global · `i` instance field.
 
-## Improvement backlog (prioritized)
-
-1. **`#define` extension functions — real miss, easy fix.**
-   Old-style / extension `.gml` files declare functions with `#define name`
-   (they can hold several such definitions). The lexer currently treats `#define`
-   as a bare directive and drops the name, so those functions aren't indexed. Fix:
-   emit a `function` symbol for `#define <id>` and attribute the following body to
-   it until the next `#define`.
-
-2. **JSDoc doc-comments — highest value.**
-   `///`-style `@description` / `@param` / `@func` / `@arg` comments above a
-   declaration carry intent and signatures (in the reference project ~30% of files
-   had them). Associating a leading `///` block with the next declaration would let
-   the index answer "what does X do / what are its args" without opening the file.
-
-3. **Enum member values are dropped.**
-   `enum E { A = 2, B = 1 << 3 }` records `A`/`B` but not their value expressions;
-   capturing them helps for bitflag / id lookups.
-
-4. **Config-scoped macros collapse.**
-   `#macro NAME …` and `#macro Config:NAME …` both index as `NAME`, producing
-   duplicate tags. Preserve the config qualifier (tag name `Config:NAME`, or a
-   `config:` field) so variants are distinguishable.
-
-5. **Object *event* code is unindexed (about half the files in a typical project).**
-   Event handlers (`Create_0.gml`, `Step_1.gml`, `Alarm_0.gml`, …) hold behaviour
-   but declare no top-level symbols, so `tags` can't point inside them
-   (`PROJECT_INDEX.md` still lists *which* events each object implements). Options,
-   by ambition: index instance-variable assignments in `Create` events; capture
-   `#region` names as coarse sub-headings; or record event sizes/summaries.
-
-6. **Anonymous functions unindexed.**
-   Intentional (callbacks/IIFEs aren't public symbols), but a few assign to keys
-   the method heuristic doesn't catch (`arr[i] = function`, `map[? "k"] = function`).
-   Low priority.
-
-## Confirmed non-issues (by design)
-- Local `var` closures, function parameters (incl. function-valued defaults),
-  non-function struct fields, and string/comment contents are not indexed.
-- Duplicate symbol names within a file are usually legitimate: the same
-  enum-member name in two different enums (disambiguated by the `owner:` field),
-  or the config-macro variants in #4.
-- Only the first `global.x = …` assignment is recorded (later ones are re-uses).
-
-A fast symbol/structure index, not a full GML compiler; call-graphs and type
-inference are out of scope.
+## Remaining / out of scope
+- Only the FIRST `global.x` / instance-field assignment is recorded (later ones
+  are re-uses).
+- Anonymous callbacks and non-Create event bodies are not symbol-indexed.
+- No call-graph or type inference — this is a fast symbol/structure index, not a
+  GML compiler.

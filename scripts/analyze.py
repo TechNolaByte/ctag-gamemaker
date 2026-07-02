@@ -59,6 +59,8 @@ for f in files:
                 tok_named += 1
             elif nx and nx[0] == "op" and nx[1] == "(":
                 anon_funcs += 1
+        elif t[0] == "define":                 # #define NAME -> a function symbol
+            tok_named += 1
         elif t[0] == "macro":
             tok_macro += 1
             first = t[1].split()[0] if t[1].split() else ""
@@ -120,8 +122,8 @@ show("macro mismatch", macro_mismatch, lambda r: "%s  tokens=%d extracted=%d" % 
 show("enum mismatch", enum_mismatch, lambda r: "%s  tokens=%d extracted=%d" % r)
 show("zero-symbol non-empty files", zero_symbol, lambda r: "%s  (%d bytes)" % r)
 show("files with duplicate symbol names", dup_names, lambda r: "%s  %s" % r)
-print("\nCOVERAGE / IMPROVEMENT SIGNALS:")
-print("  anonymous functions (callbacks/IIFE, NOT indexed):", anon_funcs)
-print("  enum members with explicit '= value' (value NOT captured):", enum_value_members)
-print("  config-scoped macros '#macro X:Y' (config lost, name kept):", config_macros)
-print("  files containing '///' JSDoc (NOT captured):", jsdoc_files)
+print("\nCOVERAGE SIGNALS:")
+print("  anonymous functions (callbacks/IIFE, not indexed by design):", anon_funcs)
+print("  enum members with explicit '= value' (value captured):", enum_value_members)
+print("  config-scoped macros '#macro X:Y' (config field captured):", config_macros)
+print("  files containing '///' JSDoc (captured for adjacent decls):", jsdoc_files)

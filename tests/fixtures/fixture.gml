@@ -52,3 +52,14 @@ var color  = $FF8800;                             // hex colour literal (2022)
 var fake   = "function not_real() { enum Nope {A} }";
 var closer = "}";                                 // brace inside string
 var braces = "a{b}c";
+
+//////////////////////////  banner comment (NOT doc, four+ slashes)
+/// @description  Adds two numbers and returns the sum.
+/// @param a          first addend
+/// @param {real} b   second addend
+function documented_fn(a, b) {
+    return a + b;
+}
+
+#define legacy_script
+    return argument0 * 2;

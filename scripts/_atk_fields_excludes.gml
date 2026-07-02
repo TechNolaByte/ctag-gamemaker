@@ -1,0 +1,10 @@
+a.b = 1;
+global.g = 2;
+self.z = 3;
+other.z = 4;
+w = function() {};
+var x = 5;
+static y = 6;
+hp += 1;
+sc == 1;
+real_field = 9;
