@@ -1,0 +1,46 @@
+#!/bin/sh
+# ---------------------------------------------------------------------------
+# gml-claude-index pre-commit hook.
+#
+# Re-parses ONLY the staged .gml / .yy / .yyp files (incremental -- never a full
+# rebuild), patches .claude-index/index.json, re-emits `tags` + PROJECT_INDEX.md,
+# and re-stages them so they land in the commit.
+#
+# PROJECT_SUBDIR is the repo-relative path to the GML project (the directory that
+# holds .claude-index/). Empty means the project IS the repo root. The installer
+# substitutes it; edit here if you move the project.
+# ---------------------------------------------------------------------------
+set -e
+
+PROJECT_SUBDIR="__PROJECT_SUBDIR__"
+
+ROOT="$(git rev-parse --show-toplevel)"
+if [ -n "$PROJECT_SUBDIR" ]; then
+  PROJ="$ROOT/$PROJECT_SUBDIR"
+  PREFIX="$PROJECT_SUBDIR/"
+else
+  PROJ="$ROOT"
+  PREFIX=""
+fi
+INDEXER="$PROJ/.claude-index/gml_index.py"
+
+# Skip silently if the tooling isn't present on this branch/checkout.
+[ -f "$INDEXER" ] || exit 0
+PY="$(command -v python || command -v python3 || true)"
+[ -z "$PY" ] && exit 0
+
+# Bail fast unless a relevant file is staged (added/copied/modified/deleted; no
+# rename detection so a move shows as delete-old + add-new).
+RELEVANT="$(git diff --cached --no-renames --name-only --diff-filter=ACMD \
+            | grep -E "^${PREFIX}.*\.(gml|yy|yyp)$" || true)"
+[ -z "$RELEVANT" ] && exit 0
+
+# Feed the NUL-delimited (space-safe) list as absolute paths; the indexer maps
+# them back to project-relative keys itself.
+git diff --cached --no-renames -z --name-only --diff-filter=ACMD \
+  | grep -zE "^${PREFIX}.*\.(gml|yy|yyp)$" \
+  | sed -z "s#^#$ROOT/#" \
+  | "$PY" "$INDEXER" --root "$PROJ" --from-stdin0
+
+git add "$PROJ/tags" "$PROJ/PROJECT_INDEX.md" "$PROJ/.claude-index/index.json" 2>/dev/null || true
+exit 0
