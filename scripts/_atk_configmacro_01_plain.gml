@@ -1,1 +1,0 @@
-#macro FOO 5
